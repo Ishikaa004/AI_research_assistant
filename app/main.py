@@ -32,7 +32,6 @@ RERANK_TOP_K = 3
 MAX_CONTEXT_CHARS = 2500
 MAX_HISTORY_MESSAGES = 2
 
-# Disable LLM compression to reduce Groq API calls.
 USE_LLM_COMPRESSION = False
 
 
@@ -43,8 +42,7 @@ USE_LLM_COMPRESSION = False
 groq_api_key = None
 
 try:
-    if "GROQ_API_KEY" in st.secrets:
-        groq_api_key = st.secrets["GROQ_API_KEY"]
+    groq_api_key = st.secrets.get("GROQ_API_KEY")
 except Exception:
     pass
 
@@ -54,7 +52,7 @@ if not groq_api_key:
 if not groq_api_key:
     st.error(
         "GROQ_API_KEY is not configured. "
-        "Add it to your .env file or Streamlit Secrets."
+        "Add it to your .env file or Streamlit Cloud Secrets."
     )
     st.stop()
 
@@ -80,36 +78,31 @@ except Exception as e:
 
 
 # ============================================================
-# SESSION STATE
+# SESSION STATE INITIALIZATION
 # ============================================================
 
-if "memory" not in st.session_state:
-    st.session_state.memory = ConversationMemory()
+def initialize_session_state():
 
-if "documents" not in st.session_state:
-    st.session_state.documents = []
+    if "memory" not in st.session_state:
+        st.session_state.memory = ConversationMemory()
 
-if "chunks" not in st.session_state:
-    st.session_state.chunks = []
+    if "documents" not in st.session_state:
+        st.session_state.documents = []
 
-if "bm25" not in st.session_state:
-    st.session_state.bm25 = None
+    if "chunks" not in st.session_state:
+        st.session_state.chunks = []
 
-if "vector_store" not in st.session_state:
-    st.session_state.vector_store = None
+    if "bm25" not in st.session_state:
+        st.session_state.bm25 = None
 
-if "embedding_model" not in st.session_state:
-    st.session_state.embedding_model = create_embedding_model()
+    if "vector_store" not in st.session_state:
+        st.session_state.vector_store = None
 
-if "rag_chain" not in st.session_state:
-    st.session_state.rag_chain = create_rag_chain(llm)
+    if "embedding_model" not in st.session_state:
+        st.session_state.embedding_model = create_embedding_model()
 
-
-# ============================================================
-# MEMORY
-# ============================================================
-
-memory = st.session_state.memory
+    if "rag_chain" not in st.session_state:
+        st.session_state.rag_chain = create_rag_chain(llm)
 
 
 # ============================================================
@@ -117,6 +110,8 @@ memory = st.session_state.memory
 # ============================================================
 
 def initialize_pipeline(file_paths):
+
+    initialize_session_state()
 
     print("\n==============================")
     print("INITIALIZING RAG PIPELINE")
@@ -180,11 +175,13 @@ def initialize_pipeline(file_paths):
 
 def pipeline_ready():
 
+    initialize_session_state()
+
     return (
-        len(st.session_state.chunks) > 0
-        and st.session_state.bm25 is not None
-        and st.session_state.vector_store is not None
-        and st.session_state.rag_chain is not None
+        len(st.session_state.get("chunks", [])) > 0
+        and st.session_state.get("bm25") is not None
+        and st.session_state.get("vector_store") is not None
+        and st.session_state.get("rag_chain") is not None
     )
 
 
@@ -228,6 +225,8 @@ def build_context(retrieved_documents):
 
 def run_rag(question):
 
+    initialize_session_state()
+
     if not question or not question.strip():
 
         return (
@@ -257,13 +256,16 @@ def run_rag(question):
         # CONVERSATION HISTORY
         # ====================================================
 
-        chat_history = memory.get_history()[-MAX_HISTORY_MESSAGES:]
+        current_memory = st.session_state.memory
+
+        chat_history = current_memory.get_history()[
+            -MAX_HISTORY_MESSAGES:
+        ]
 
         # ====================================================
         # QUERY PROCESSING
         # ====================================================
 
-        # Use original query to save Groq API calls.
         transformed_query = question
 
         queries = [question]
@@ -282,9 +284,11 @@ def run_rag(question):
             # FAISS RETRIEVAL
             try:
 
-                faiss_docs = st.session_state.vector_store.similarity_search(
-                    query,
-                    k=RETRIEVAL_K
+                faiss_docs = (
+                    st.session_state.vector_store.similarity_search(
+                        query,
+                        k=RETRIEVAL_K
+                    )
                 )
 
                 vector_results.append(faiss_docs)
@@ -364,7 +368,6 @@ def run_rag(question):
 
         print("Reranked results:", len(results))
 
-        # KEEP TOP 3
         results = results[:RERANK_TOP_K]
 
         retrieved_documents = results.copy()
@@ -419,7 +422,7 @@ def run_rag(question):
             }
         )
 
-        # Normalize LangChain response
+        # NORMALIZE LANGCHAIN RESPONSE
         if hasattr(answer, "content"):
             answer = answer.content
 
@@ -432,9 +435,9 @@ def run_rag(question):
         # SAVE MEMORY
         # ====================================================
 
-        memory.add_user_message(question)
+        current_memory.add_user_message(question)
 
-        memory.add_ai_message(answer)
+        current_memory.add_ai_message(answer)
 
         print("Conversation memory saved successfully.")
 
