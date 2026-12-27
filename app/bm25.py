@@ -1,7 +1,5 @@
 import re
 from rank_bm25 import BM25Okapi
-
-
 def tokenize(text):
     return re.findall(
         r"\b[a-zA-Z0-9]+\b",
@@ -31,4 +29,4 @@ def bm25_search(bm25, documents, query, k=5):
         n=k
     )
 
-    return results
+    return results 

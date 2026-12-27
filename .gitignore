@@ -28,3 +28,6 @@ data/chat_history.json
 # OS
 .DS_Store
 data/chat_history.json
+
+# Streamlit secrets
+.streamlit/secrets.toml

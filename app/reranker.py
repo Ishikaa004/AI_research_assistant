@@ -1,5 +1,5 @@
-import re
 
+import re
 
 STOP_WORDS = {
     "the", "a", "an", "is", "are", "was", "were",
@@ -10,7 +10,12 @@ STOP_WORDS = {
 
 
 def tokenize(text):
-    words = re.findall(r"\b[a-zA-Z0-9]+\b", text.lower())
+    """Convert text into lowercase words and remove stop words."""
+
+    words = re.findall(
+        r"\b[a-zA-Z0-9]+\b",
+        text.lower()
+    )
 
     return [
         word
@@ -20,44 +25,65 @@ def tokenize(text):
 
 
 def rerank_documents(question, documents):
+    """
+    Rerank retrieved documents based on their
+    keyword similarity with the question.
 
-    question_words = tokenize(question)
+    Exact word match: 2 points
+    Prefix match: 1 point
+    """
 
-    scored_documents = []
+    try:
+        print("\nRERANKING STARTED")
 
-    for document in documents:
+        question_words = set(tokenize(question))
 
-        document_words = tokenize(
-            document.page_content
-        )
+        print("Question words:", question_words)
+        print("Documents received:", len(documents))
 
-        score = 0
+        scored_documents = []
 
-        for q_word in question_words:
+        for document in documents:
 
-            for d_word in document_words:
+            document_words = set(
+                tokenize(document.page_content)
+            )
 
-                # Exact match
-                if q_word == d_word:
+            score = 0
+
+            for q_word in question_words:
+
+                if q_word in document_words:
                     score += 2
 
-                # Simple word-stem matching
-                elif (
+                elif any(
                     q_word.startswith(d_word)
                     or d_word.startswith(q_word)
+                    for d_word in document_words
                 ):
                     score += 1
 
-        scored_documents.append(
-            (document, score)
+            scored_documents.append(
+                (document, score)
+            )
+
+        # Sort documents by score (highest first)
+        scored_documents.sort(
+            key=lambda x: x[1],
+            reverse=True
         )
 
-    scored_documents.sort(
-        key=lambda x: x[1],
-        reverse=True
-    )
+        ranked_documents = [
+            document
+            for document, score in scored_documents
+        ]
 
-    return [
-        document
-        for document, score in scored_documents
-    ]
+        print("RERANKING COMPLETED")
+        print("Documents after reranking:", len(ranked_documents))
+
+        return ranked_documents
+
+    except Exception as e:
+
+        print("RERANKER ERROR:", repr(e))
+        raise

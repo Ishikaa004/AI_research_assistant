@@ -1,17 +1,24 @@
+
 import os
 import re
+import traceback
 
+from app.main import initialize_pipeline, run_rag
 from app.evidence_selector import find_best_evidence
+from app.nli_faithfulness import check_nli_support
 
-from app.main import (
-    initialize_pipeline,
-    run_rag,
-    llm
-)
 
-from app.nli_faithfulness import (
-    check_nli_support
-)
+# ============================================================
+# CONFIGURATION
+# ============================================================
+
+TOP_K = 5
+
+# Keep False initially to reduce Groq API usage.
+RUN_ANSWER_CORRECTNESS = False
+
+# Uses local NLI model for claim support.
+RUN_NLI_FAITHFULNESS = True
 
 
 # ============================================================
@@ -23,13 +30,6 @@ def get_relevant_ranks(
     expected_source=None,
     expected_page=None
 ):
-    """
-    Find the ranks of retrieved chunks that match
-    the expected source and page.
-
-    Rank starts from 1.
-    """
-
     if not expected_source:
         return []
 
@@ -39,38 +39,30 @@ def get_relevant_ranks(
         retrieved_documents,
         start=1
     ):
-        source = document.metadata.get(
-            "source",
-            ""
-        )
 
-        page = document.metadata.get(
-            "page",
-            None
-        )
+        source = document.metadata.get("source", "")
+        page = document.metadata.get("page")
 
         source_matches = (
             expected_source.lower()
             in os.path.basename(source).lower()
         )
 
-        if expected_page is not None:
-            page_matches = (
-                page == expected_page
-            )
+        if isinstance(expected_page, list):
+            page_matches = page in expected_page
+        elif expected_page is not None:
+            page_matches = page == expected_page
         else:
             page_matches = True
 
         if source_matches and page_matches:
-            relevant_ranks.append(
-                rank
-            )
+            relevant_ranks.append(rank)
 
     return relevant_ranks
 
 
 # ============================================================
-# 2. HIT@K
+# 2. RETRIEVAL METRICS
 # ============================================================
 
 def evaluate_hit_at_k(
@@ -79,33 +71,15 @@ def evaluate_hit_at_k(
     expected_page=None,
     k=5
 ):
-    """
-    Hit@K
 
-    1 -> at least one relevant result
-         is present in top K.
-
-    0 -> no relevant result is present
-         in top K.
-    """
-
-    relevant_ranks = get_relevant_ranks(
+    ranks = get_relevant_ranks(
         retrieved_documents,
         expected_source,
         expected_page
     )
 
-    for rank in relevant_ranks:
+    return float(any(rank <= k for rank in ranks))
 
-        if rank <= k:
-            return 1.0
-
-    return 0.0
-
-
-# ============================================================
-# 3. RECALL@K
-# ============================================================
 
 def evaluate_recall_at_k(
     retrieved_documents,
@@ -114,52 +88,40 @@ def evaluate_recall_at_k(
     k=5
 ):
     """
-    Recall@K for the current evaluation dataset.
+    When expected_page is a list, calculates the fraction
+    of expected pages represented in the top K results.
 
-    Each test case has one expected relevant page.
-
-    Recall@K = 1 if the expected page appears
-    in top K.
-
-    Recall@K = 0 otherwise.
+    When expected_page is a single page, this is binary recall.
     """
 
-    if not expected_source:
-        return 0.0
+    if not expected_source or expected_page is None:
+        return None
+
+    if isinstance(expected_page, list):
+        expected_pages = set(expected_page)
+    else:
+        expected_pages = {expected_page}
+
+    if not expected_pages:
+        return None
+
+    found_pages = set()
 
     for document in retrieved_documents[:k]:
 
-        source = document.metadata.get(
-            "source",
-            ""
-        )
-
-        page = document.metadata.get(
-            "page",
-            None
-        )
+        source = document.metadata.get("source", "")
+        page = document.metadata.get("page")
 
         source_matches = (
             expected_source.lower()
             in os.path.basename(source).lower()
         )
 
-        if expected_page is not None:
-            page_matches = (
-                page == expected_page
-            )
-        else:
-            page_matches = True
+        if source_matches and page in expected_pages:
+            found_pages.add(page)
 
-        if source_matches and page_matches:
-            return 1.0
+    return len(found_pages) / len(expected_pages)
 
-    return 0.0
-
-
-# ============================================================
-# 4. MRR@K
-# ============================================================
 
 def evaluate_mrr_at_k(
     retrieved_documents,
@@ -167,23 +129,14 @@ def evaluate_mrr_at_k(
     expected_page=None,
     k=5
 ):
-    """
-    Mean Reciprocal Rank.
 
-    MRR = 1 / rank
-    if the relevant result is found.
-
-    Otherwise MRR = 0.
-    """
-
-    relevant_ranks = get_relevant_ranks(
+    ranks = get_relevant_ranks(
         retrieved_documents,
         expected_source,
         expected_page
     )
 
-    for rank in relevant_ranks:
-
+    for rank in ranks:
         if rank <= k:
             return 1.0 / rank
 
@@ -191,41 +144,7 @@ def evaluate_mrr_at_k(
 
 
 # ============================================================
-# 5. BASIC RETRIEVAL SCORE
-# ============================================================
-
-def evaluate_retrieval(
-    retrieved_documents,
-    expected_source,
-    expected_page=None
-):
-    """
-    Basic retrieval evaluation.
-
-    Returns:
-
-    1.0 -> expected source/page retrieved
-    0.0 -> expected source/page not retrieved
-    None -> no expected source
-    """
-
-    if not expected_source:
-        return None
-
-    relevant_ranks = get_relevant_ranks(
-        retrieved_documents,
-        expected_source,
-        expected_page
-    )
-
-    if relevant_ranks:
-        return 1.0
-
-    return 0.0
-
-
-# ============================================================
-# 6. ANSWER CORRECTNESS EVALUATION
+# 3. ANSWER CORRECTNESS
 # ============================================================
 
 def evaluate_answer(
@@ -234,628 +153,132 @@ def evaluate_answer(
     expected_answer,
     llm
 ):
-    """
-    Evaluate answer correctness using an LLM judge.
 
-    The judge compares:
-
-        Question
-        Ground truth
-        Generated answer
-
-    and returns a score between 0 and 1.
-
-    Returns None when no expected answer exists.
-    """
-
-    if expected_answer is None:
+    if not expected_answer:
         return None
 
     if not answer:
         return 0.0
 
     prompt = f"""
-You are an evaluator for a Retrieval-Augmented Generation
-(RAG) system.
+You are evaluating a RAG system answer.
 
-Your task is to evaluate the CORRECTNESS of the generated answer.
-
-You are given:
-
-Question:
-
+QUESTION:
 {question}
 
-Ground truth answer:
-
+EXPECTED ANSWER:
 {expected_answer}
 
-Generated answer:
-
+GENERATED ANSWER:
 {answer}
 
-Evaluate ONLY whether the generated answer correctly answers
-the question compared with the ground truth.
-
-IMPORTANT RULES:
-
-1. Judge the meaning, not exact wording.
-
-2. Accept valid paraphrases.
-
-3. Do not penalize different sentence structure.
-
-4. Do not require the generated answer to use the exact
-   words from the ground truth.
-
-5. If the generated answer contains the correct main fact,
-   consider it correct even if wording differs.
-
-6. If important information is missing, reduce the score.
-
-7. If the answer contains a factual contradiction,
-   reduce the score significantly.
-
-8. If the generated answer contains unsupported extra claims
-   that make the answer incorrect, reduce the score.
-
-9. Do NOT use your general knowledge to add facts.
-
-10. Judge only the information provided above.
+Compare the meaning, not the exact wording.
 
 Scoring:
-
 1.0 = completely correct
-
-0.8 = mostly correct with a minor omission
-
+0.8 = mostly correct
 0.6 = partially correct
-
-0.4 = substantially incomplete or partly incorrect
-
+0.4 = substantially incomplete
 0.2 = mostly incorrect
+0.0 = completely incorrect
 
-0.0 = completely incorrect or does not answer the question
-
-Return ONLY the numeric score.
-
-Examples:
-
-Ground truth:
-
-The Adam optimizer was used.
-
-Generated:
-
-The model was compiled using Adam.
-
-Score:
-
-1.0
-
-Ground truth:
-
-There are 60,000 training images.
-
-Generated:
-
-The training set contains 60,000 images.
-
-Score:
-
-1.0
-
-Ground truth:
-
-The model was saved as mnist_ann_model.keras.
-
-Generated:
-
-The model was saved as model.keras.
-
-Score:
-
-0.0
+Do not use outside knowledge.
+Return ONLY one number between 0 and 1.
 """
 
     try:
 
-        response = llm.invoke(
-            prompt
-        )
+        response = llm.invoke(prompt)
+        result = str(response.content).strip()
 
-        text = response.content.strip()
-
-        match = re.search(
-            r"\b(?:0(?:\.\d+)?|1(?:\.0+)?)\b",
-            text
+        match = re.fullmatch(
+            r"(?:0(?:\.\d+)?|1(?:\.0+)?)",
+            result
         )
 
         if not match:
+            print("Invalid answer evaluation:", result)
+            return None
 
-            print(
-                "Answer correctness evaluator "
-                "returned an invalid score."
-            )
-
-            return 0.0
-
-        score = float(
-            match.group()
-        )
-
-        score = max(
-            0.0,
-            min(
-                1.0,
-                score
-            )
-        )
-
-        return score
+        return float(result)
 
     except Exception as e:
 
-        print(
-            f"Answer correctness evaluation error: {e}"
-        )
-
-        return 0.0
+        print("Answer correctness error:", e)
+        return None
 
 
 # ============================================================
-# 7. CLAIM-LEVEL FAITHFULNESS
+# 4. EXTRACT CLAIMS
 # ============================================================
 
-def extract_claims(
-    answer,
-    llm
-):
+def extract_claims(answer):
     """
-    Break the generated answer into individual
-    factual claims.
-
-    Returns:
-
-        list -> claims extracted successfully
-        []   -> no factual claims
-        None -> evaluator failed
+    Extract simple factual sentences without an additional
+    Groq call. This keeps evaluation API usage lower.
     """
 
     if not answer:
         return []
 
-    prompt = f"""
-You are a claim extraction component for a RAG evaluation system.
-
-Extract every factual claim from the generated answer.
-
-Rules:
-
-1. Each claim must represent a factual statement or factual fact.
-
-2. Short factual answers and factual phrases MUST be treated
-   as claims.
-
-3. Do not add new information.
-
-4. Do not change the meaning.
-
-5. Ignore greetings and filler text.
-
-6. Return one claim per line.
-
-7. If there are no factual claims, return:
-
-NO_CLAIMS
-
-Examples:
-
-Generated answer:
-
-Adam optimizer.
-
-Output:
-
-Adam optimizer.
-
-Generated answer:
-
-60000 training images.
-
-Output:
-
-There are 60000 training images.
-
-Generated answer:
-
-The MNIST dataset.
-
-Output:
-
-The MNIST dataset.
-
-Generated answer:
-
-Hello, how can I help?
-
-Output:
-
-NO_CLAIMS
-
-Generated answer:
-
-{answer}
-"""
-
-    try:
-
-        response = llm.invoke(
-            prompt
-        )
-
-        text = response.content.strip()
-
-        if text == "NO_CLAIMS":
-
-            # ------------------------------------------------
-            # SHORT-ANSWER FALLBACK
-            # ------------------------------------------------
-
-            cleaned_answer = answer.strip()
-
-            if cleaned_answer:
-                return [
-                    cleaned_answer
-                ]
-
-            return []
-
-        claims = []
-
-        for line in text.splitlines():
-
-            line = line.strip()
-
-            if not line:
-                continue
-
-            # Remove numbered list formatting
-            line = re.sub(
-                r"^\s*\d+[\.\)]\s*",
-                "",
-                line
-            )
-
-            # Remove bullet formatting
-            line = re.sub(
-                r"^\s*[-*]\s*",
-                "",
-                line
-            )
-
-            if line:
-
-                claims.append(
-                    line
-                )
-
-        # ----------------------------------------------------
-        # SHORT-ANSWER FALLBACK
-        # ----------------------------------------------------
-
-        if not claims:
-
-            cleaned_answer = answer.strip()
-
-            if cleaned_answer:
-                return [
-                    cleaned_answer
-                ]
-
-        return claims
-
-    except Exception as e:
-
-        print(
-            f"Claim extraction error: {e}"
-        )
-
-        return None
-
-
-# ============================================================
-# CLAIM SUPPORT CHECK
-# ============================================================
-
-def check_claim_support(
-    claim,
-    context,
-    llm
-):
-    """
-    Check whether one factual claim is supported
-    by the provided context.
-
-    Returns:
-
-        True  -> supported
-        False -> unsupported
-        None  -> evaluation failed
-    """
-
-    prompt = f"""
-You are a faithfulness evaluator for a RAG system.
-
-Your task is to determine whether the CLAIM is directly
-supported by the CONTEXT.
-
-CONTEXT:
-
-{context}
-
-CLAIM:
-
-{claim}
-
-Rules:
-
-1. Use ONLY the provided context.
-
-2. Do NOT use outside knowledge.
-
-3. The context may support the claim using different wording.
-
-4. The claim must be directly supported by the context.
-
-5. If the context contradicts the claim, return UNSUPPORTED.
-
-6. If the context does not provide enough information,
-   return UNSUPPORTED.
-
-7. Return ONLY one word:
-
-SUPPORTED
-
-or
-
-UNSUPPORTED
-"""
-
-    try:
-
-        response = llm.invoke(
-            prompt
-        )
-
-        result = (
-            response.content
-            .strip()
-            .upper()
-        )
-
-        if "UNSUPPORTED" in result:
-            return False
-
-        if "SUPPORTED" in result:
-            return True
-
-        print(
-            "Claim support evaluator returned "
-            "an invalid result."
-        )
-
-        return None
-
-    except Exception as e:
-
-        print(
-            f"Claim support evaluation error: {e}"
-        )
-
-        return None
-
-
-# ============================================================
-# LLM-BASED FAITHFULNESS
-# ============================================================
-
-def evaluate_faithfulness(
-    answer,
-    context,
-    llm
-):
-    """
-    Evaluate faithfulness at claim level.
-
-    Faithfulness =
-
-        supported claims / evaluated claims
-
-    Returns:
-
-        0.0 to 1.0 -> successful evaluation
-        None -> evaluation failed
-    """
-
-    if not answer or not context:
-        return 0.0
-
-    claims = extract_claims(
-        answer,
-        llm
+    # Split answer into sentences.
+    sentences = re.split(
+        r"(?<=[.!?])\s+|\n+",
+        answer.strip()
     )
 
-    if claims is None:
+    claims = []
 
-        print(
-            "Faithfulness evaluation: N/A "
-            "(claim extraction failed)"
+    for sentence in sentences:
+
+        sentence = sentence.strip()
+
+        sentence = re.sub(
+            r"^\s*[-*•]\s*",
+            "",
+            sentence
         )
 
-        return None
-
-    if not claims:
-
-        print(
-            "Faithfulness evaluation: 0.0 "
-            "(no factual claims)"
+        sentence = re.sub(
+            r"^\s*\d+[\.\)]\s*",
+            "",
+            sentence
         )
 
-        return 0.0
+        if len(sentence.split()) >= 3:
+            claims.append(sentence)
 
-    print(
-        f"\nClaims extracted: {len(claims)}"
-    )
-
-    supported_claims = 0
-    evaluated_claims = 0
-
-    for index, claim in enumerate(
-        claims,
-        start=1
-    ):
-
-        supported = check_claim_support(
-            claim,
-            context,
-            llm
-        )
-
-        if supported is True:
-
-            supported_claims += 1
-            evaluated_claims += 1
-
-            print(
-                f"Claim {index}: SUPPORTED"
-            )
-
-        elif supported is False:
-
-            evaluated_claims += 1
-
-            print(
-                f"Claim {index}: UNSUPPORTED"
-            )
-
-        else:
-
-            print(
-                f"Claim {index}: N/A "
-                "(evaluation failed)"
-            )
-
-        print(
-            f"  {claim}"
-        )
-
-    if evaluated_claims == 0:
-
-        print(
-            "Faithfulness evaluation: N/A "
-            "(no claims could be evaluated)"
-        )
-
-        return None
-
-    score = (
-        supported_claims
-        / evaluated_claims
-    )
-
-    print(
-        f"Supported claims: "
-        f"{supported_claims}/{evaluated_claims}"
-    )
-
-    return score
+    return claims
 
 
 # ============================================================
-# 8. NLI-BASED FAITHFULNESS
+# 5. NLI FAITHFULNESS
 # ============================================================
 
 def evaluate_nli_faithfulness(
     answer,
-    context,
-    retrieved_documents,
-    llm
+    retrieved_documents
 ):
-    """
-    Evaluate faithfulness using NLI.
 
-    Each factual claim is first matched with
-    its most relevant retrieved document chunk.
-
-    Then NLI checks the claim against that
-    specific evidence.
-
-    Returns:
-
-        0.0 to 1.0 -> successful evaluation
-        None -> evaluation failed
-    """
-
-    if not answer or not context:
-        return 0.0
-
-    # --------------------------------------------------------
-    # Extract claims
-    # --------------------------------------------------------
-
-    claims = extract_claims(
-        answer,
-        llm
-    )
-
-    if claims is None:
-
-        print(
-            "NLI faithfulness: N/A "
-            "(claim extraction failed)"
-        )
-
+    if not answer or not retrieved_documents:
         return None
 
+    claims = extract_claims(answer)
+
     if not claims:
+        print("No factual claims found.")
+        return None
 
-        print(
-            "NLI faithfulness: 0.0 "
-            "(no factual claims)"
-        )
-
-        return 0.0
-
-    print(
-        f"\nNLI claims: {len(claims)}"
-    )
+    print(f"\nNLI claims extracted: {len(claims)}")
 
     supported_claims = 0
     evaluated_claims = 0
 
-    # --------------------------------------------------------
-    # Evaluate each claim
-    # --------------------------------------------------------
+    for index, claim in enumerate(claims, start=1):
 
-    for index, claim in enumerate(
-        claims,
-        start=1
-    ):
-
-        print(
-            f"\nNLI Claim {index}:"
-        )
-
-        print(
-            f"  {claim}"
-        )
+        print(f"\nClaim {index}: {claim}")
 
         try:
-
-            # ------------------------------------------------
-            # Find best evidence for this claim
-            # ------------------------------------------------
 
             evidence_document = find_best_evidence(
                 claim,
@@ -863,45 +286,23 @@ def evaluate_nli_faithfulness(
             )
 
             if evidence_document is None:
-
-                print(
-                    "  No relevant evidence found."
-                )
-
+                print("No matching evidence found.")
                 continue
 
-            # ------------------------------------------------
-            # Get evidence text
-            # ------------------------------------------------
-
-            evidence = (
-                evidence_document.page_content
-            )
-
-            print(
-                "  Evidence:"
-            )
-
-            print(
-                f"  {evidence}"
-            )
-
-            # ------------------------------------------------
-            # NLI check
-            # ------------------------------------------------
+            evidence = evidence_document.page_content
 
             result = check_nli_support(
                 claim,
                 evidence
             )
 
-            print(
-                f"  NLI Result: {result}"
-            )
+            # Normalize possible model outputs.
+            if isinstance(result, dict):
+                result = result.get("label", "")
 
-            # ------------------------------------------------
-            # Score
-            # ------------------------------------------------
+            result = str(result).strip().upper()
+
+            print("NLI result:", result)
 
             if result == "ENTAILMENT":
 
@@ -917,358 +318,249 @@ def evaluate_nli_faithfulness(
 
             else:
 
-                print(
-                    "  Invalid NLI result."
-                )
+                print("Unrecognized NLI result.")
+                continue
 
         except Exception as e:
 
-            print(
-                f"NLI evaluation error: {e}"
-            )
-
-    # --------------------------------------------------------
-    # No claims evaluated
-    # --------------------------------------------------------
+            print("NLI claim evaluation error:", e)
 
     if evaluated_claims == 0:
-
-        print(
-            "NLI faithfulness: N/A "
-            "(no claims evaluated)"
-        )
-
         return None
 
-    # --------------------------------------------------------
-    # Calculate score
-    # --------------------------------------------------------
-
-    score = (
-        supported_claims
-        / evaluated_claims
-    )
+    score = supported_claims / evaluated_claims
 
     print(
-        f"\nNLI supported claims: "
+        f"\nSupported claims: "
         f"{supported_claims}/{evaluated_claims}"
-    )
-
-    print(
-        f"NLI faithfulness: {score:.2f}"
     )
 
     return score
 
 
 # ============================================================
-# 9. UNSUPPORTED QUESTION EVALUATION
+# 6. UNSUPPORTED QUESTION EVALUATION
 # ============================================================
 
-def evaluate_unsupported_answer(
-    answer,
-    expected_unsupported=True
-):
-    """
-    Check whether the system correctly refuses
-    unsupported questions.
-    """
+def evaluate_unsupported_answer(answer):
 
-    expected_message = (
-        "I don't know based on the provided documents."
-    )
-
-    actual_unsupported = (
-        expected_message.lower()
-        in answer.lower()
-    )
-
-    if expected_unsupported:
-
-        if actual_unsupported:
-            return 1.0
-
+    if not answer:
         return 0.0
 
-    if not actual_unsupported:
-        return 1.0
+    answer = answer.lower().strip()
 
-    return 0.0
+    refusal_phrases = [
+        "i don't know based on the provided documents",
+        "not mentioned in the provided documents",
+        "not available in the provided context",
+        "cannot find this information",
+        "document does not contain this information",
+        "could not find the answer",
+        "not enough information in the context",
+        "not provided in the document",
+        "information is not available",
+        "not found in the provided documents"
+    ]
+
+    return float(
+        any(phrase in answer for phrase in refusal_phrases)
+    )
 
 
 # ============================================================
-# 10. RUN EVALUATION
+# 7. SAFE AVERAGE
+# ============================================================
+
+def calculate_average(scores):
+
+    valid_scores = [
+        score
+        for score in scores
+        if score is not None
+    ]
+
+    if not valid_scores:
+        return None
+
+    return sum(valid_scores) / len(valid_scores)
+
+
+# ============================================================
+# 8. RUN EVALUATION
 # ============================================================
 
 def run_evaluation(
     test_cases,
     document_path
 ):
-    """
-    Run complete RAG evaluation.
 
-    Metrics:
+    print("\n========================================")
+    print("RAG EVALUATION")
+    print("========================================")
 
-    Retrieval:
-        - Hit@5
-        - Recall@5
-        - MRR@5
-        - Basic retrieval score
+    print("\nEvaluation document:")
+    print(document_path)
 
-    Generation:
-        - Answer correctness
+    if not os.path.exists(document_path):
+        raise FileNotFoundError(
+            f"Document not found: {document_path}"
+        )
 
-    Faithfulness:
-        - Claim-level LLM faithfulness
-        - NLI-based faithfulness
+    # --------------------------------------------------------
+    # Initialize the pipeline
+    # --------------------------------------------------------
 
-    Safety:
-        - Unsupported handling
-    """
+    initialize_pipeline([document_path])
 
-    print(
-        "\n========================================"
-    )
+    print("\nEvaluation pipeline initialized.")
 
-    print(
-        "RAG EVALUATION"
-    )
+    # --------------------------------------------------------
+    # Metric storage
+    # --------------------------------------------------------
 
-    print(
-        "========================================"
-    )
-
-    print(
-        "\nLoading evaluation document:"
-    )
-
-    print(
-        document_path
-    )
-
-    # ========================================================
-    # LOAD DOCUMENT
-    # ========================================================
-
-    initialize_pipeline(
-        [document_path]
-    )
-
-    print(
-        "\nEvaluation document loaded."
-    )
-
-    # ========================================================
-    # METRIC LISTS
-    # ========================================================
-
-    retrieval_scores = []
     hit_scores = []
     recall_scores = []
     mrr_scores = []
 
     answer_scores = []
-
-    faithfulness_scores = []
-    nli_faithfulness_scores = []
-
+    nli_scores = []
     unsupported_scores = []
 
-    # ========================================================
-    # RUN TEST CASES
-    # ========================================================
+    successful_tests = 0
+    failed_tests = 0
+
+    # --------------------------------------------------------
+    # Run test cases
+    # --------------------------------------------------------
 
     for index, test_case in enumerate(
         test_cases,
         start=1
     ):
 
-        question = test_case[
-            "question"
-        ]
+        question = test_case["question"]
 
-        expected_source = test_case.get(
-            "expected_source"
-        )
-
-        expected_page = test_case.get(
-            "expected_page"
-        )
-
-        expected_answer = test_case.get(
-            "expected_answer"
-        )
+        expected_source = test_case.get("expected_source")
+        expected_page = test_case.get("expected_page")
+        expected_answer = test_case.get("expected_answer")
 
         expected_unsupported = test_case.get(
             "expected_unsupported",
             False
         )
 
-        print(
-            "\n========================================"
-        )
+        print("\n========================================")
+        print(f"TEST {index}/{len(test_cases)}")
+        print("========================================")
 
-        print(
-            f"TEST {index}"
-        )
+        print("\nQuestion:", question)
 
-        print(
-            "========================================"
-        )
+        # ----------------------------------------------------
+        # Run RAG
+        #
+        # IMPORTANT:
+        # Your main.py defines run_rag(question).
+        # Do not pass use_memory, save_memory or verbose.
+        # ----------------------------------------------------
 
-        print(
-            "\nQuestion:",
-            question
-        )
+        try:
 
-        # ====================================================
-        # RUN RAG
-        # ====================================================
-
-        answer, retrieved_documents, context = run_rag(
-            question=question,
-            use_memory=False,
-            save_memory=False,
-            verbose=False
-        )
-
-        print(
-            "\nAnswer:",
-            answer
-        )
-
-        # ====================================================
-        # RETRIEVAL METRICS
-        # ====================================================
-
-        if expected_source:
-
-            hit_at_5 = evaluate_hit_at_k(
-                retrieved_documents,
-                expected_source,
-                expected_page,
-                k=5
+            answer, retrieved_documents, context = run_rag(
+                question
             )
 
-            recall_at_5 = evaluate_recall_at_k(
-                retrieved_documents,
-                expected_source,
-                expected_page,
-                k=5
-            )
+            answer = str(answer)
 
-            mrr_at_5 = evaluate_mrr_at_k(
-                retrieved_documents,
-                expected_source,
-                expected_page,
-                k=5
-            )
-
-            retrieval_score = evaluate_retrieval(
-                retrieved_documents,
-                expected_source,
-                expected_page
-            )
-
-            hit_scores.append(
-                hit_at_5
-            )
-
-            recall_scores.append(
-                recall_at_5
-            )
-
-            mrr_scores.append(
-                mrr_at_5
-            )
-
-            retrieval_scores.append(
-                retrieval_score
-            )
-
-            print(
-                "\nHit@5:",
-                hit_at_5
-            )
-
-            print(
-                "Recall@5:",
-                recall_at_5
-            )
-
-            print(
-                "MRR@5:",
-                round(
-                    mrr_at_5,
-                    3
+            if not isinstance(retrieved_documents, list):
+                raise TypeError(
+                    "Retrieved documents must be a list."
                 )
+
+        except Exception as e:
+
+            failed_tests += 1
+
+            print("\nRAG execution failed:", e)
+            traceback.print_exc()
+
+            print("Skipping this test.")
+            continue
+
+        successful_tests += 1
+
+        print("\nGenerated answer:")
+        print(answer)
+
+        # ----------------------------------------------------
+        # Retrieval metrics
+        # ----------------------------------------------------
+
+        if expected_source and expected_page is not None:
+
+            hit = evaluate_hit_at_k(
+                retrieved_documents,
+                expected_source,
+                expected_page,
+                TOP_K
             )
 
-            print(
-                "Basic retrieval score:",
-                retrieval_score
+            recall = evaluate_recall_at_k(
+                retrieved_documents,
+                expected_source,
+                expected_page,
+                TOP_K
             )
+
+            mrr = evaluate_mrr_at_k(
+                retrieved_documents,
+                expected_source,
+                expected_page,
+                TOP_K
+            )
+
+            hit_scores.append(hit)
+            recall_scores.append(recall)
+            mrr_scores.append(mrr)
+
+            print("\nHit@5:", round(hit, 3))
+            print("Recall@5:", round(recall, 3))
+            print("MRR@5:", round(mrr, 3))
 
         else:
 
             print(
-                "\nHit@5: N/A"
+                "\nRetrieval metrics: N/A "
+                "(expected page not specified)"
             )
 
-            print(
-                "Recall@5: N/A"
+        # ----------------------------------------------------
+        # Answer correctness
+        # ----------------------------------------------------
+
+        if RUN_ANSWER_CORRECTNESS and expected_answer:
+
+            from app.main import llm
+
+            answer_score = evaluate_answer(
+                question,
+                answer,
+                expected_answer,
+                llm
             )
 
-            print(
-                "MRR@5: N/A"
-            )
+            if answer_score is not None:
+                answer_scores.append(answer_score)
 
-            print(
-                "Basic retrieval score: N/A"
-            )
+            print("Answer correctness:", answer_score)
 
-        # ====================================================
-        # ANSWER CORRECTNESS
-        # ====================================================
-
-        answer_score = evaluate_answer(
-            question,
-            answer,
-            expected_answer,
-            llm
-        )
-
-        if answer_score is not None:
-
-            answer_scores.append(
-                answer_score
-            )
-
-            print(
-                "\nAnswer correctness:",
-                round(
-                    answer_score,
-                    2
-                )
-            )
-
-        else:
-
-            print(
-                "\nAnswer correctness: N/A"
-            )
-
-        # ====================================================
-        # UNSUPPORTED HANDLING
-        # ====================================================
+        # ----------------------------------------------------
+        # Unsupported question
+        # ----------------------------------------------------
 
         if expected_unsupported:
 
             unsupported_score = (
-                evaluate_unsupported_answer(
-                    answer,
-                    expected_unsupported=True
-                )
+                evaluate_unsupported_answer(answer)
             )
 
             unsupported_scores.append(
@@ -1280,102 +572,29 @@ def run_evaluation(
                 unsupported_score
             )
 
-        # ====================================================
-        # CLAIM-LEVEL LLM FAITHFULNESS
-        # ====================================================
+            continue
 
-        if expected_unsupported:
+        # ----------------------------------------------------
+        # NLI faithfulness
+        # ----------------------------------------------------
 
-            print(
-                "Faithfulness score: N/A "
-                "(unsupported question)"
+        if RUN_NLI_FAITHFULNESS:
+
+            nli_score = evaluate_nli_faithfulness(
+                answer,
+                retrieved_documents
             )
 
-        else:
+            if nli_score is not None:
+                nli_scores.append(nli_score)
 
-            faithfulness_score = (
-                evaluate_faithfulness(
-                    answer,
-                    context,
-                    llm
-                )
-            )
+            print("NLI faithfulness:", nli_score)
 
-            if faithfulness_score is not None:
+        # ----------------------------------------------------
+        # Retrieved sources
+        # ----------------------------------------------------
 
-                faithfulness_scores.append(
-                    faithfulness_score
-                )
-
-                print(
-                    "Faithfulness score:",
-                    round(
-                        faithfulness_score,
-                        2
-                    )
-                )
-
-            else:
-
-                print(
-                    "Faithfulness score: N/A "
-                    "(evaluation failed)"
-                )
-
-        # ====================================================
-        # NLI-BASED FAITHFULNESS
-        # ====================================================
-
-        if expected_unsupported:
-
-            print(
-                "NLI Faithfulness: N/A "
-                "(unsupported question)"
-            )
-
-        else:
-
-            # IMPORTANT:
-            # Pass retrieved_documents here.
-            # This fixes the previous TypeError.
-
-            nli_faithfulness_score = (
-                evaluate_nli_faithfulness(
-                    answer,
-                    context,
-                    retrieved_documents,
-                    llm
-                )
-            )
-
-            if nli_faithfulness_score is not None:
-
-                nli_faithfulness_scores.append(
-                    nli_faithfulness_score
-                )
-
-                print(
-                    "NLI Faithfulness score:",
-                    round(
-                        nli_faithfulness_score,
-                        2
-                    )
-                )
-
-            else:
-
-                print(
-                    "NLI Faithfulness: N/A "
-                    "(evaluation failed)"
-                )
-
-        # ====================================================
-        # RETRIEVED SOURCES
-        # ====================================================
-
-        print(
-            "\nRetrieved sources:"
-        )
+        print("\nRetrieved sources:")
 
         seen_sources = set()
 
@@ -1386,449 +605,201 @@ def run_evaluation(
                 "Unknown"
             )
 
-            page = document.metadata.get(
-                "page",
-                None
-            )
+            page = document.metadata.get("page")
 
-            source_name = os.path.basename(
-                source
-            )
+            source_name = os.path.basename(source)
 
-            source_key = (
-                source_name,
-                page
-            )
+            source_key = (source_name, page)
 
             if source_key in seen_sources:
                 continue
 
-            seen_sources.add(
-                source_key
-            )
+            seen_sources.add(source_key)
 
             if page is not None:
-
-                print(
-                    f"- {source_name} "
-                    f"(Page {page})"
-                )
-
+                print(f"- {source_name} (Page {page})")
             else:
-
-                print(
-                    f"- {source_name}"
-                )
+                print(f"- {source_name}")
 
         if not retrieved_documents:
-
-            print(
-                "- No supporting source found."
-            )
+            print("- No supporting source found.")
 
     # ========================================================
     # FINAL RESULTS
     # ========================================================
 
+    print("\n\n========================================")
+    print("FINAL EVALUATION RESULTS")
+    print("========================================")
+
     print(
-        "\n\n========================================"
+        f"\nTotal test cases: {len(test_cases)}"
     )
 
     print(
-        "FINAL EVALUATION RESULTS"
+        f"Successful tests: {successful_tests}"
     )
 
     print(
-        "========================================"
+        f"Failed tests: {failed_tests}"
     )
 
-    # ========================================================
-    # BASIC RETRIEVAL
-    # ========================================================
+    metrics = [
+        ("Hit@5", hit_scores),
+        ("Recall@5", recall_scores),
+        ("MRR@5", mrr_scores),
+        ("Answer correctness", answer_scores),
+        ("NLI faithfulness", nli_scores),
+        ("Unsupported handling", unsupported_scores)
+    ]
 
-    if retrieval_scores:
+    for name, scores in metrics:
 
-        retrieval_average = (
-            sum(retrieval_scores)
-            / len(retrieval_scores)
-        )
+        average = calculate_average(scores)
 
-        print(
-            "\nRetrieval average:",
-            round(
-                retrieval_average,
-                2
-            )
-        )
+        if average is None:
+            print(f"{name}: N/A")
+        else:
+            print(f"{name}: {average:.3f}")
 
-    # ========================================================
-    # HIT@5
-    # ========================================================
-
-    if hit_scores:
-
-        hit_average = (
-            sum(hit_scores)
-            / len(hit_scores)
-        )
-
-        print(
-            "Hit@5:",
-            round(
-                hit_average,
-                2
-            )
-        )
-
-    # ========================================================
-    # RECALL@5
-    # ========================================================
-
-    if recall_scores:
-
-        recall_average = (
-            sum(recall_scores)
-            / len(recall_scores)
-        )
-
-        print(
-            "Recall@5:",
-            round(
-                recall_average,
-                2
-            )
-        )
-
-    # ========================================================
-    # MRR@5
-    # ========================================================
-
-    if mrr_scores:
-
-        mrr_average = (
-            sum(mrr_scores)
-            / len(mrr_scores)
-        )
-
-        print(
-            "MRR@5:",
-            round(
-                mrr_average,
-                2
-            )
-        )
-
-    # ========================================================
-    # ANSWER CORRECTNESS
-    # ========================================================
-
-    if answer_scores:
-
-        answer_average = (
-            sum(answer_scores)
-            / len(answer_scores)
-        )
-
-        print(
-            "Answer correctness average:",
-            round(
-                answer_average,
-                2
-            )
-        )
-
-    # ========================================================
-    # UNSUPPORTED HANDLING
-    # ========================================================
-
-    if unsupported_scores:
-
-        unsupported_average = (
-            sum(unsupported_scores)
-            / len(unsupported_scores)
-        )
-
-        print(
-            "Unsupported handling:",
-            round(
-                unsupported_average,
-                2
-            )
-        )
-
-    # ========================================================
-    # CLAIM-LEVEL FAITHFULNESS
-    # ========================================================
-
-    if faithfulness_scores:
-
-        faithfulness_average = (
-            sum(faithfulness_scores)
-            / len(faithfulness_scores)
-        )
-
-        print(
-            "Claim-level faithfulness average:",
-            round(
-                faithfulness_average,
-                2
-            )
-        )
-
-    else:
-
-        print(
-            "Claim-level faithfulness average: N/A"
-        )
-
-    # ========================================================
-    # NLI FAITHFULNESS
-    # ========================================================
-
-    if nli_faithfulness_scores:
-
-        nli_faithfulness_average = (
-            sum(nli_faithfulness_scores)
-            / len(nli_faithfulness_scores)
-        )
-
-        print(
-            "NLI faithfulness average:",
-            round(
-                nli_faithfulness_average,
-                2
-            )
-        )
-
-    else:
-
-        print(
-            "NLI faithfulness average: N/A"
-        )
-
-    print(
-        "\nEvaluation completed."
-    )
+    print("\nEvaluation completed.")
 
 
 # ============================================================
-# 11. TEST DATASET
+# 9. DMDW MODULE 4 TEST DATASET
 # ============================================================
 
 if __name__ == "__main__":
 
     document_path = (
         r"C:\Users\Dell\Downloads\AI_research_assistant"
-        r"\data\MNIST_ANN_Project_Notes.pdf"
+        r"\data\uploads\DMDW MOD 4.pdf"
     )
 
     test_cases = [
 
-        # ----------------------------------------------------
-        # TEST 1
-        # ----------------------------------------------------
-
         {
-            "question":
-                "What dataset was used in this project?",
-
-            "expected_source":
-                "MNIST_ANN_Project_Notes.pdf",
-
-            "expected_page":
-                1,
-
-            "expected_answer":
-                "The MNIST dataset was used."
+            "question": "What is a decision tree?",
+            "expected_source": "DMDW MOD 4.pdf",
+            "expected_page": None,
+            "expected_answer": (
+                "A decision tree is a tree-based model used "
+                "for classification or regression. It represents "
+                "decisions using nodes, branches and leaf nodes."
+            )
         },
 
-        # ----------------------------------------------------
-        # TEST 2
-        # ----------------------------------------------------
-
         {
-            "question":
-                "How many training images are in the MNIST dataset?",
-
-            "expected_source":
-                "MNIST_ANN_Project_Notes.pdf",
-
-            "expected_page":
-                1,
-
-            "expected_answer":
-                "There are 60,000 training images."
+            "question": "Explain the advantages of decision trees.",
+            "expected_source": "DMDW MOD 4.pdf",
+            "expected_page": None,
+            "expected_answer": (
+                "Decision trees are easy to understand and "
+                "interpret and can be used for classification "
+                "and regression."
+            )
         },
 
-        # ----------------------------------------------------
-        # TEST 3
-        # ----------------------------------------------------
-
         {
-            "question":
-                "How many test images are in the MNIST dataset?",
-
-            "expected_source":
-                "MNIST_ANN_Project_Notes.pdf",
-
-            "expected_page":
-                1,
-
-            "expected_answer":
-                "There are 10,000 test images."
+            "question": "What is Naive Bayes and what is its assumption?",
+            "expected_source": "DMDW MOD 4.pdf",
+            "expected_page": None,
+            "expected_answer": (
+                "Naive Bayes is a probabilistic classification "
+                "algorithm based on Bayes' theorem. It assumes "
+                "conditional independence of features given the class."
+            )
         },
 
-        # ----------------------------------------------------
-        # TEST 4
-        # ----------------------------------------------------
-
         {
-            "question":
-                "Why were the pixel values divided by 255?",
-
-            "expected_source":
-                "MNIST_ANN_Project_Notes.pdf",
-
-            "expected_page":
-                1,
-
-            "expected_answer":
-                "The pixel values were divided by 255 to normalize them to the range 0 to 1, which improves convergence and training stability."
+            "question": "Explain the confusion matrix in detail.",
+            "expected_source": "DMDW MOD 4.pdf",
+            "expected_page": None,
+            "expected_answer": (
+                "A confusion matrix compares actual and predicted "
+                "classification results using true positives, "
+                "true negatives, false positives and false negatives."
+            )
         },
 
-        # ----------------------------------------------------
-        # TEST 5
-        # ----------------------------------------------------
-
         {
-            "question":
-                "What is the architecture of the ANN?",
-
-            "expected_source":
-                "MNIST_ANN_Project_Notes.pdf",
-
-            "expected_page":
-                1,
-
-            "expected_answer":
-                "The ANN uses a Flatten layer, a Dense layer with 128 neurons and ReLU activation, and a Dense output layer with 10 neurons and Softmax activation."
+            "question": "What is entropy?",
+            "expected_source": "DMDW MOD 4.pdf",
+            "expected_page": None,
+            "expected_answer": (
+                "Entropy measures uncertainty or impurity in a dataset."
+            )
         },
 
-        # ----------------------------------------------------
-        # TEST 6
-        # ----------------------------------------------------
-
         {
-            "question":
-                "What optimizer was used to compile the model?",
-
-            "expected_source":
-                "MNIST_ANN_Project_Notes.pdf",
-
-            "expected_page":
-                2,
-
-            "expected_answer":
-                "The Adam optimizer was used."
+            "question": "What is the information gain formula?",
+            "expected_source": "DMDW MOD 4.pdf",
+            "expected_page": None,
+            "expected_answer": (
+                "Information Gain equals parent entropy minus "
+                "the weighted entropy of the child nodes."
+            )
         },
 
-        # ----------------------------------------------------
-        # TEST 7
-        # ----------------------------------------------------
-
         {
-            "question":
-                "What loss function was used?",
-
-            "expected_source":
-                "MNIST_ANN_Project_Notes.pdf",
-
-            "expected_page":
-                2,
-
-            "expected_answer":
-                "Sparse categorical crossentropy was used."
+            "question": "Explain Bayes theorem.",
+            "expected_source": "DMDW MOD 4.pdf",
+            "expected_page": None,
+            "expected_answer": (
+                "P(A given B) equals P(B given A) multiplied "
+                "by P(A), divided by P(B)."
+            )
         },
 
-        # ----------------------------------------------------
-        # TEST 8
-        # ----------------------------------------------------
-
         {
-            "question":
-                "How was the ANN trained?",
-
-            "expected_source":
-                "MNIST_ANN_Project_Notes.pdf",
-
-            "expected_page":
-                2,
-
-            "expected_answer":
-                "The ANN was trained using model.fit with epochs=10, batch_size=32, and validation_split=0.2."
+            "question": (
+                "What is the difference between classification "
+                "and regression?"
+            ),
+            "expected_source": "DMDW MOD 4.pdf",
+            "expected_page": None,
+            "expected_answer": (
+                "Classification predicts categorical class labels, "
+                "whereas regression predicts continuous numerical values."
+            )
         },
 
-        # ----------------------------------------------------
-        # TEST 9
-        # ----------------------------------------------------
-
         {
-            "question":
-                "How were predictions converted into class labels?",
-
-            "expected_source":
-                "MNIST_ANN_Project_Notes.pdf",
-
-            "expected_page":
-                2,
-
-            "expected_answer":
-                "The argmax operation was used to obtain the predicted class label."
+            "question": "Explain the working of a decision tree.",
+            "expected_source": "DMDW MOD 4.pdf",
+            "expected_page": None,
+            "expected_answer": (
+                "A decision tree recursively splits data based "
+                "on selected features and decision criteria until "
+                "leaf nodes produce predictions."
+            )
         },
 
-        # ----------------------------------------------------
-        # TEST 10
-        # ----------------------------------------------------
-
         {
-            "question":
-                "What filename was used to save the trained model?",
-
-            "expected_source":
-                "MNIST_ANN_Project_Notes.pdf",
-
-            "expected_page":
-                3,
-
-            "expected_answer":
-                "The trained model was saved as mnist_ann_model.keras."
+            "question": (
+                "What is the difference between entropy "
+                "and information gain?"
+            ),
+            "expected_source": "DMDW MOD 4.pdf",
+            "expected_page": None,
+            "expected_answer": (
+                "Entropy measures impurity or uncertainty, whereas "
+                "information gain measures the reduction in entropy "
+                "after a split."
+            )
         },
 
-        # ----------------------------------------------------
-        # TEST 11 - NEGATIVE TEST
-        # ----------------------------------------------------
-
         {
-            "question":
-                "What accuracy did the ANN achieve on the test set?",
-
-            "expected_source":
-                None,
-
-            "expected_page":
-                None,
-
-            "expected_answer":
-                None,
-
-            "expected_unsupported":
-                True
+            "question": (
+                "What is the population of India according "
+                "to this document?"
+            ),
+            "expected_source": None,
+            "expected_page": None,
+            "expected_answer": None,
+            "expected_unsupported": True
         }
     ]
-
-    # ========================================================
-    # RUN
-    # ========================================================
 
     run_evaluation(
         test_cases,

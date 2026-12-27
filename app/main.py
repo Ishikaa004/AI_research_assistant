@@ -1,71 +1,61 @@
+
 import os
+import traceback
 
 import streamlit as st
 from dotenv import load_dotenv
 from langchain_groq import ChatGroq
 
-from app.compressor import compress_documents
 from app.loader import load_document
 from app.chunker import split_documents
 from app.embedder import create_embedding_model
 from app.vectorstore import create_vector_store
 from app.rag import create_rag_chain
 from app.reranker import rerank_documents
-from app.query_transform import transform_query
-from app.multi_query import generate_queries
 from app.bm25 import create_bm25_index, bm25_search
 from app.rrf import reciprocal_rank_fusion
-from app.metadata_filter import filter_documents
 from app.memory import ConversationMemory
+from app.compressor import compress_documents
 
 
 # ============================================================
-# ENVIRONMENT / API KEY
+# CONFIGURATION
 # ============================================================
 
 load_dotenv()
 
-# First try Streamlit Cloud Secrets
+MODEL_NAME = "openai/gpt-oss-20b"
+
+RETRIEVAL_K = 5
+RERANK_TOP_K = 3
+
+MAX_CONTEXT_CHARS = 2500
+MAX_HISTORY_MESSAGES = 2
+
+# Disable LLM compression to reduce Groq API calls.
+USE_LLM_COMPRESSION = False
+
+
+# ============================================================
+# API KEY
+# ============================================================
+
 groq_api_key = None
 
 try:
     if "GROQ_API_KEY" in st.secrets:
         groq_api_key = st.secrets["GROQ_API_KEY"]
-except Exception as e:
-    print(f"Streamlit Secrets error: {e}")
+except Exception:
+    pass
 
-# If Streamlit Secret is not available, try local .env
 if not groq_api_key:
     groq_api_key = os.getenv("GROQ_API_KEY")
-
-
-# ============================================================
-# SAFE API KEY CHECK
-# ============================================================
 
 if not groq_api_key:
     st.error(
         "GROQ_API_KEY is not configured. "
-        "Add it to Streamlit Secrets or your local .env file."
+        "Add it to your .env file or Streamlit Secrets."
     )
-
-    # Safe diagnostic
-    try:
-        available_secrets = list(st.secrets.keys())
-
-        if available_secrets:
-            st.warning(
-                f"Streamlit Secrets detected: {available_secrets}"
-            )
-        else:
-            st.warning(
-                "No Streamlit Secrets were detected."
-            )
-    except Exception:
-        st.warning(
-            "Streamlit Secrets could not be accessed."
-        )
-
     st.stop()
 
 
@@ -75,12 +65,13 @@ if not groq_api_key:
 
 try:
     llm = ChatGroq(
-        model="openai/gpt-oss-20b",
+        model=MODEL_NAME,
         temperature=0,
-        api_key=groq_api_key
+        api_key=groq_api_key,
+        max_tokens=1024
     )
 
-    print("LLM created successfully!")
+    print("Groq LLM initialized successfully.")
 
 except Exception as e:
     st.error("Failed to initialize Groq LLM.")
@@ -89,53 +80,49 @@ except Exception as e:
 
 
 # ============================================================
-# GLOBAL VARIABLES
+# SESSION STATE
 # ============================================================
 
-documents = []
-chunks = []
+if "memory" not in st.session_state:
+    st.session_state.memory = ConversationMemory()
 
-bm25 = None
-vector_store = None
-rag_chain = None
+if "documents" not in st.session_state:
+    st.session_state.documents = []
 
-memory = ConversationMemory()
+if "chunks" not in st.session_state:
+    st.session_state.chunks = []
 
+if "bm25" not in st.session_state:
+    st.session_state.bm25 = None
 
-# ============================================================
-# EMBEDDING MODEL
-# ============================================================
+if "vector_store" not in st.session_state:
+    st.session_state.vector_store = None
 
-embedding_model = create_embedding_model()
+if "embedding_model" not in st.session_state:
+    st.session_state.embedding_model = create_embedding_model()
 
-
-# ============================================================
-# CREATE RAG CHAIN
-# ============================================================
-
-rag_chain = create_rag_chain(llm)
+if "rag_chain" not in st.session_state:
+    st.session_state.rag_chain = create_rag_chain(llm)
 
 
 # ============================================================
-# PIPELINE INITIALIZATION
+# MEMORY
+# ============================================================
+
+memory = st.session_state.memory
+
+
+# ============================================================
+# INITIALIZE PIPELINE
 # ============================================================
 
 def initialize_pipeline(file_paths):
 
-    global documents
-    global chunks
-    global bm25
-    global vector_store
-
     print("\n==============================")
-    print("Initializing RAG Pipeline")
+    print("INITIALIZING RAG PIPELINE")
     print("==============================")
 
-    documents = []
-
-    # --------------------------------------------------------
-    # LOAD DOCUMENTS
-    # --------------------------------------------------------
+    loaded_documents = []
 
     for file_path in file_paths:
 
@@ -143,85 +130,96 @@ def initialize_pipeline(file_paths):
 
         loaded_docs = load_document(file_path)
 
-        documents.extend(loaded_docs)
+        loaded_documents.extend(loaded_docs)
 
-    print(
-        f"Loaded documents: {len(documents)}"
-    )
+    if not loaded_documents:
+        raise ValueError("No readable documents were loaded.")
 
-    # --------------------------------------------------------
+    print("Loaded documents:", len(loaded_documents))
+
     # CHUNK DOCUMENTS
-    # --------------------------------------------------------
+    created_chunks = split_documents(loaded_documents)
 
-    chunks = split_documents(documents)
+    if not created_chunks:
+        raise ValueError("No chunks were created.")
 
-    print(
-        f"Created chunks: {len(chunks)}"
-    )
+    print("Created chunks:", len(created_chunks))
 
-    # --------------------------------------------------------
-    # CREATE BM25 INDEX
-    # --------------------------------------------------------
-
-    bm25 = create_bm25_index(chunks)
+    # CREATE BM25
+    created_bm25 = create_bm25_index(created_chunks)
 
     print("BM25 index created.")
 
-    # --------------------------------------------------------
-    # CREATE FAISS VECTOR STORE
-    # --------------------------------------------------------
-
-    vector_store = create_vector_store(
-        chunks,
-        embedding_model
+    # CREATE FAISS
+    created_vector_store = create_vector_store(
+        created_chunks,
+        st.session_state.embedding_model
     )
+
+    if created_vector_store is None:
+        raise ValueError("FAISS vector store creation failed.")
 
     print("FAISS vector store created.")
 
+    # SAVE IN SESSION STATE
+    st.session_state.documents = loaded_documents
+    st.session_state.chunks = created_chunks
+    st.session_state.bm25 = created_bm25
+    st.session_state.vector_store = created_vector_store
+
     print("\n==============================")
-    print("Pipeline Ready")
+    print("PIPELINE READY")
     print("==============================\n")
+
+    return len(loaded_documents), len(created_chunks)
 
 
 # ============================================================
-# CHECK PIPELINE STATUS
+# PIPELINE STATUS
 # ============================================================
 
 def pipeline_ready():
 
     return (
-        len(chunks) > 0
-        and bm25 is not None
-        and vector_store is not None
-        and rag_chain is not None
+        len(st.session_state.chunks) > 0
+        and st.session_state.bm25 is not None
+        and st.session_state.vector_store is not None
+        and st.session_state.rag_chain is not None
     )
 
 
 # ============================================================
-# EVIDENCE CHECK
+# BUILD CONTEXT
 # ============================================================
 
-def check_evidence(question, documents):
+def build_context(retrieved_documents):
 
-    if not documents:
-        return False
+    context_parts = []
+    total_chars = 0
 
-    question_words = set(
-        question.lower().split()
-    )
+    for document in retrieved_documents:
 
-    for document in documents:
+        content = document.page_content.strip()
 
-        document_words = set(
-            document.page_content.lower().split()
-        )
+        if not content:
+            continue
 
-        overlap = question_words & document_words
+        remaining = MAX_CONTEXT_CHARS - total_chars
 
-        if len(overlap) >= 1:
-            return True
+        if remaining <= 0:
+            break
 
-    return False
+        content = content[:remaining]
+
+        context_parts.append(content)
+
+        total_chars += len(content)
+
+    context = "\n\n".join(context_parts)
+
+    print("Final context characters:", len(context))
+
+    return context
 
 
 # ============================================================
@@ -230,11 +228,13 @@ def check_evidence(question, documents):
 
 def run_rag(question):
 
-    global documents
-    global chunks
-    global bm25
-    global vector_store
-    global rag_chain
+    if not question or not question.strip():
+
+        return (
+            "Please enter a valid question.",
+            [],
+            ""
+        )
 
     if not pipeline_ready():
 
@@ -244,231 +244,174 @@ def run_rag(question):
             ""
         )
 
-    print("\n")
-    print("===================================")
+    question = question.strip()
+
+    print("\n===================================")
     print("QUESTION")
     print(question)
     print("===================================")
 
-    # ========================================================
-    # METADATA FILTER
-    # ========================================================
-
-    filtered_chunks = filter_documents(
-        chunks,
-        question
-    )
-
-    if not filtered_chunks:
-        filtered_chunks = chunks
-
-    print(
-        f"Metadata filtered chunks: "
-        f"{len(filtered_chunks)}"
-    )
-
-    # ========================================================
-    # CONVERSATION HISTORY
-    # ========================================================
-
-    chat_history = memory.get_history()
-
-    # ========================================================
-    # QUERY TRANSFORMATION
-    # ========================================================
-
-    transformed_query = transform_query(
-        llm,
-        question,
-        chat_history
-    )
-
-    print(
-        f"\nTransformed query:\n"
-        f"{transformed_query}"
-    )
-
-    # ========================================================
-    # MULTI QUERY
-    # ========================================================
-
-    queries = generate_queries(
-        llm,
-        transformed_query
-    )
-
-    if not queries:
-        queries = [transformed_query]
-
-    print("\nGenerated queries:")
-
-    for query in queries:
-        print(f"- {query}")
-
-    # ========================================================
-    # HYBRID RETRIEVAL
-    # ========================================================
-
-    vector_results = []
-    bm25_results = []
-
-    for query in queries:
-
-        # ----------------------------------------------------
-        # FAISS
-        # ----------------------------------------------------
-
-        try:
-
-            faiss_docs = vector_store.similarity_search(
-                query,
-                k=5
-            )
-
-            vector_results.extend(
-                faiss_docs
-            )
-
-        except Exception as e:
-
-            print(
-                f"FAISS retrieval error: {e}"
-            )
-
-        # ----------------------------------------------------
-        # BM25
-        # ----------------------------------------------------
-
-        try:
-
-            bm25_docs = bm25_search(
-                bm25,
-                query,
-                k=5
-            )
-
-            bm25_results.extend(
-                bm25_docs
-            )
-
-        except Exception as e:
-
-            print(
-                f"BM25 retrieval error: {e}"
-            )
-
-    print(
-        f"\nFAISS results: "
-        f"{len(vector_results)}"
-    )
-
-    print(
-        f"BM25 results: "
-        f"{len(bm25_results)}"
-    )
-
-    # ========================================================
-    # RRF FUSION
-    # ========================================================
-
-    results = reciprocal_rank_fusion(
-        vector_results,
-        bm25_results
-    )
-
-    print(
-        f"RRF results: "
-        f"{len(results)}"
-    )
-
-    # ========================================================
-    # RERANKING
-    # ========================================================
-
-    results = rerank_documents(
-        transformed_query,
-        results
-    )
-
-    print(
-        f"Reranked results: "
-        f"{len(results)}"
-    )
-
-    # Keep top results
-    results = results[:8]
-
-    # ========================================================
-    # SAVE RETRIEVED DOCUMENTS
-    # BEFORE COMPRESSION
-    # ========================================================
-
-    retrieved_documents = results.copy()
-
-    # ========================================================
-    # CONTEXTUAL COMPRESSION
-    # ========================================================
-
-    compressed_results = compress_documents(
-        llm,
-        transformed_query,
-        results
-    )
-
-    print(
-        f"Compressed results: "
-        f"{len(compressed_results)}"
-    )
-
-    # ========================================================
-    # BUILD FINAL CONTEXT
-    # ========================================================
-
-    context_parts = []
-
-    for document in compressed_results:
-
-        context_parts.append(
-            document.page_content
-        )
-
-    context = "\n\n".join(
-        context_parts
-    )
-
-    # ========================================================
-    # EVIDENCE CHECK
-    # ========================================================
-
-    evidence_available = check_evidence(
-        transformed_query,
-        retrieved_documents
-    )
-
-    if not evidence_available:
-
-        answer = (
-            "I don't know based on the provided documents."
-        )
-
-        memory.add_message(
-            question,
-            answer
-        )
-
-        return (
-            answer,
-            retrieved_documents,
-            context
-        )
-
-    # ========================================================
-    # RAG GENERATION
-    # ========================================================
-
     try:
 
-        answer = rag_chain.invoke(
+        # ====================================================
+        # CONVERSATION HISTORY
+        # ====================================================
+
+        chat_history = memory.get_history()[-MAX_HISTORY_MESSAGES:]
+
+        # ====================================================
+        # QUERY PROCESSING
+        # ====================================================
+
+        # Use original query to save Groq API calls.
+        transformed_query = question
+
+        queries = [question]
+
+        print("Using original query:", transformed_query)
+
+        # ====================================================
+        # HYBRID RETRIEVAL
+        # ====================================================
+
+        vector_results = []
+        bm25_results = []
+
+        for query in queries:
+
+            # FAISS RETRIEVAL
+            try:
+
+                faiss_docs = st.session_state.vector_store.similarity_search(
+                    query,
+                    k=RETRIEVAL_K
+                )
+
+                vector_results.append(faiss_docs)
+
+            except Exception as e:
+
+                print("FAISS retrieval error:", e)
+
+            # BM25 RETRIEVAL
+            try:
+
+                bm25_docs = bm25_search(
+                    st.session_state.bm25,
+                    st.session_state.chunks,
+                    query,
+                    k=RETRIEVAL_K
+                )
+
+                bm25_results.append(bm25_docs)
+
+            except Exception as e:
+
+                print("BM25 retrieval error:", e)
+
+        print(
+            "\nFAISS results:",
+            sum(len(result) for result in vector_results)
+        )
+
+        print(
+            "BM25 results:",
+            sum(len(result) for result in bm25_results)
+        )
+
+        # ====================================================
+        # CHECK RETRIEVAL
+        # ====================================================
+
+        result_lists = vector_results + bm25_results
+
+        if not result_lists:
+
+            return (
+                "No documents could be retrieved.",
+                [],
+                ""
+            )
+
+        # ====================================================
+        # RRF FUSION
+        # ====================================================
+
+        print("\nSTEP: RRF Fusion")
+
+        results = reciprocal_rank_fusion(result_lists)
+
+        print("RRF results:", len(results))
+
+        if not results:
+
+            return (
+                "No relevant documents were found.",
+                [],
+                ""
+            )
+
+        # ====================================================
+        # RERANKING
+        # ====================================================
+
+        print("\nSTEP: Reranking")
+
+        results = rerank_documents(
+            transformed_query,
+            results
+        )
+
+        print("Reranked results:", len(results))
+
+        # KEEP TOP 3
+        results = results[:RERANK_TOP_K]
+
+        retrieved_documents = results.copy()
+
+        # ====================================================
+        # COMPRESSION
+        # ====================================================
+
+        print("\nSTEP: Context Processing")
+
+        if USE_LLM_COMPRESSION:
+
+            compressed_results = compress_documents(
+                llm,
+                transformed_query,
+                results
+            )
+
+        else:
+
+            compressed_results = results
+
+            print("LLM compression skipped to save API usage.")
+
+        print("Context documents:", len(compressed_results))
+
+        # ====================================================
+        # BUILD CONTEXT
+        # ====================================================
+
+        context = build_context(compressed_results)
+
+        if not context.strip():
+
+            return (
+                "No useful context was found.",
+                retrieved_documents,
+                ""
+            )
+
+        # ====================================================
+        # RAG GENERATION
+        # ====================================================
+
+        print("\nSTEP: RAG Generation")
+
+        answer = st.session_state.rag_chain.invoke(
             {
                 "question": question,
                 "context": context,
@@ -476,96 +419,86 @@ def run_rag(question):
             }
         )
 
+        # Normalize LangChain response
+        if hasattr(answer, "content"):
+            answer = answer.content
+
+        if not isinstance(answer, str):
+            answer = str(answer)
+
+        print("RAG generation completed.")
+
+        # ====================================================
+        # SAVE MEMORY
+        # ====================================================
+
+        memory.add_user_message(question)
+
+        memory.add_ai_message(answer)
+
+        print("Conversation memory saved successfully.")
+
+        # ====================================================
+        # RETURN RESULTS
+        # ====================================================
+
+        return (
+            answer,
+            retrieved_documents,
+            context
+        )
+
     except Exception as e:
 
-        print(
-            f"RAG generation error: {e}"
-        )
+        print("\n==============================")
+        print("RAG PIPELINE ERROR")
+        print("==============================")
 
-        answer = (
-            "Something went wrong while generating "
-            "the answer."
-        )
+        print("ERROR TYPE:", type(e).__name__)
+        print("ERROR MESSAGE:", str(e))
 
-    # ========================================================
-    # SAVE MEMORY
-    # ========================================================
+        traceback.print_exc()
 
-    memory.add_message(
-        question,
-        answer
-    )
+        print("==============================\n")
 
-    # ========================================================
-    # RETURN
-    # ========================================================
-
-    return (
-        answer,
-        retrieved_documents,
-        context
-    )
+        raise
 
 
 # ============================================================
-# CHAT FUNCTION
+# COMMAND LINE CHAT
 # ============================================================
 
 def chat():
 
-    print(
-        "\nAI Research Assistant started."
-    )
+    print("\nAI Research Assistant started.")
 
     while True:
 
-        question = input(
-            "\nAsk a question: "
-        )
+        question = input("\nAsk a question: ")
 
-        if question.lower() in [
-            "exit",
-            "quit",
-            "bye"
-        ]:
+        if question.lower() in ["exit", "quit", "bye"]:
 
-            print(
-                "Goodbye!"
-            )
-
+            print("Goodbye!")
             break
 
         if not question.strip():
-
             continue
 
         try:
 
-            answer, results, context = run_rag(
-                question
-            )
+            answer, results, context = run_rag(question)
 
-            print(
-                "\nANSWER:"
-            )
-
+            print("\nANSWER:")
             print(answer)
 
-            print(
-                "\nSOURCES:"
-            )
+            print("\nSOURCES:")
 
             for document in results:
-
-                print(
-                    document.metadata
-                )
+                print(document.metadata)
 
         except Exception as e:
 
-            print(
-                f"\nError: {e}"
-            )
+            print("Error:", e)
 
 
 # ============================================================
@@ -573,5 +506,4 @@ def chat():
 # ============================================================
 
 if __name__ == "__main__":
-
     chat()
